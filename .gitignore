@@ -1,0 +1,22 @@
+# Swift / SwiftPM build artifacts
+.build/
+/.build
+*.o
+*.swiftmodule
+.swiftpm/
+
+# Compiled root executable and atomic-install temp file
+/hanyin
+.hanyin.tmp
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# macOS
+.DS_Store
+
+# Local preview / calibration test outputs
+/preview*.png
+/calib*.png
+*.tmp

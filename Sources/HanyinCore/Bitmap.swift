@@ -1,0 +1,165 @@
+import Foundation
+import AppKit
+import CoreGraphics
+import CoreText
+import ImageIO
+import CoreImage
+
+/// 8-bit grayscale bitmap used for local rendering before 1-bit conversion and CPCL `EG` encoding.
+public struct MonoBitmap {
+    public let width: Int
+    public let height: Int
+    public var gray: [UInt8] // 0 = black .. 255 = white
+
+    public init(width: Int, height: Int, white: Bool = true) {
+        self.width = width
+        self.height = height
+        self.gray = [UInt8](repeating: white ? 255 : 0, count: width * height)
+    }
+
+    /// CPCL `EG` payload (ASCII hex): `1` = black dot, `0` = white dot, MSB = leftmost pixel.
+    /// Uses Floyd–Steinberg dithering by default, or a fixed `threshold` (0–255) when provided.
+    public func egHexData(threshold: Double? = nil) -> [UInt8] {
+        let wb = (width + 7) / 8
+        var packed = [UInt8](repeating: 0, count: wb * height)
+        var work = gray.map { Double($0) }
+        let digits = Array("0123456789ABCDEF".utf8)
+        var hex = [UInt8]()
+        hex.reserveCapacity(wb * height * 2)
+
+        for y in 0..<height {
+            for x in 0..<width {
+                let idx = y * width + x
+                let old = work[idx]
+                let isBlack = old < (threshold ?? 128.0)
+                if isBlack { packed[y * wb + x / 8] |= (0x80 >> UInt8(x % 8)) }
+                if threshold == nil {
+                    let err = old - (isBlack ? 0.0 : 255.0)
+                    if x + 1 < width { work[idx + 1] += err * 7.0 / 16.0 }
+                    if y + 1 < height {
+                        if x > 0 { work[idx + width - 1] += err * 3.0 / 16.0 }
+                        work[idx + width] += err * 5.0 / 16.0
+                        if x + 1 < width { work[idx + width + 1] += err * 1.0 / 16.0 }
+                    }
+                }
+            }
+        }
+        for b in packed {
+            hex.append(digits[Int(b >> 4)])
+            hex.append(digits[Int(b & 0x0F)])
+        }
+        return hex
+    }
+
+    /// Appends unprinted white dot rows so CPCL page `height` physically advances paper by these rows.
+    public func extendedByBlankRows(_ extra: Int) -> MonoBitmap {
+        guard extra > 0 else { return self }
+        var m = MonoBitmap(width: width, height: height + extra)
+        m.gray = gray + [UInt8](repeating: 255, count: width * extra)
+        return m
+    }
+
+    public func savePNG(path: String) {
+        let cs = CGColorSpaceCreateDeviceGray()
+        var copy = gray
+        guard let ctx = CGContext(
+            data: &copy, width: width, height: height,
+            bitsPerComponent: 8, bytesPerRow: width, space: cs,
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ), let img = ctx.makeImage(),
+           let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, "public.png" as CFString, 1, nil) else {
+            return
+        }
+        CGImageDestinationAddImage(dest, img, nil)
+        CGImageDestinationFinalize(dest)
+    }
+}
+
+func withGrayCanvas(width w: Int, height h: Int, _ draw: (CGContext) -> Void) -> MonoBitmap {
+    let cs = CGColorSpaceCreateDeviceGray()
+    let ctx = CGContext(
+        data: nil, width: w, height: h,
+        bitsPerComponent: 8, bytesPerRow: w, space: cs,
+        bitmapInfo: CGImageAlphaInfo.none.rawValue
+    )!
+    ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    // Flip to top-down user coordinates (y = 0 at top).
+    ctx.translateBy(x: 0, y: CGFloat(h))
+    ctx.scaleBy(x: 1, y: -1)
+    ctx.interpolationQuality = .high
+    ctx.setStrokeColor(CGColor(gray: 0, alpha: 1))
+    ctx.setFillColor(CGColor(gray: 0, alpha: 1))
+    draw(ctx)
+    var bmp = MonoBitmap(width: w, height: h)
+    bmp.gray = [UInt8](UnsafeBufferPointer(start: ctx.data!.assumingMemoryBound(to: UInt8.self), count: w * h))
+    return bmp
+}
+
+func drawText(_ text: String, in ctx: CGContext, x: CGFloat, yBaselineFromTop: CGFloat, size: CGFloat, bold: Bool = false) {
+    let font = CTFontCreateWithName((bold ? "PingFangSC-Semibold" : "PingFangSC-Regular") as CFString, size, nil)
+    let attrs: [NSAttributedString.Key: Any] = [
+        kCTFontAttributeName as NSAttributedString.Key: font,
+        kCTForegroundColorAttributeName as NSAttributedString.Key: CGColor(gray: 0, alpha: 1),
+    ]
+    let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attrs))
+    ctx.saveGState()
+    ctx.translateBy(x: x, y: yBaselineFromTop)
+    ctx.scaleBy(x: 1, y: -1)
+    ctx.textPosition = .zero
+    CTLineDraw(line, ctx)
+    ctx.restoreGState()
+}
+
+func measureText(_ text: String, size: CGFloat, bold: Bool = false) -> CGFloat {
+    let font = CTFontCreateWithName((bold ? "PingFangSC-Semibold" : "PingFangSC-Regular") as CFString, size, nil)
+    let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [kCTFontAttributeName as NSAttributedString.Key: font]))
+    // Use bounding rect width (includes overhang) so wrapping doesn't underestimate glyph advance.
+    return CTLineGetBoundsWithOptions(line, .useOpticalBounds).width
+}
+
+func wrapText(_ text: String, maxWidth: CGFloat, size: CGFloat) -> [String] {
+    var lines: [String] = []
+    for para in text.components(separatedBy: "\n") {
+        if para.isEmpty { lines.append(""); continue }
+        var cur = ""
+        for ch in para {
+            let cand = cur + String(ch)
+            if measureText(cand, size: size) > maxWidth && !cur.isEmpty {
+                lines.append(cur)
+                cur = String(ch)
+            } else {
+                cur = cand
+            }
+        }
+        if !cur.isEmpty { lines.append(cur) }
+    }
+    return lines.isEmpty ? [""] : lines
+}
+
+func generateQR(_ string: String, size: CGFloat) -> CGImage? {
+    guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+    filter.setValue(string.data(using: .utf8), forKey: "inputMessage")
+    filter.setValue("M", forKey: "inputCorrectionLevel")
+    guard let ci = filter.outputImage else { return nil }
+    let scale = size / ci.extent.width
+    let scaled = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+    return CIContext(options: nil).createCGImage(scaled, from: scaled.extent)
+}
+
+func drawImageUnflipped(_ img: CGImage, in ctx: CGContext, rect: CGRect) {
+    let scale = min(rect.width / CGFloat(img.width), rect.height / CGFloat(img.height))
+    let dw = CGFloat(img.width) * scale
+    let dh = CGFloat(img.height) * scale
+    ctx.saveGState()
+    ctx.translateBy(x: rect.minX, y: rect.midY - dh / 2)
+    ctx.scaleBy(x: 1, y: -1)
+    ctx.draw(img, in: CGRect(x: 0, y: -dh, width: dw, height: dh))
+    ctx.restoreGState()
+}
+
+func drawImageFile(_ path: String, in ctx: CGContext, rect: CGRect) {
+    guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+          let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return }
+    drawImageUnflipped(img, in: ctx, rect: rect)
+}
