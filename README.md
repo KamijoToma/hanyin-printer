@@ -8,6 +8,7 @@ macOS 下的汉印（HPRT）**HM-A300 / HM-A300E** 蓝牙热敏打印机驱动�
 - **常驻蓝牙连接 + 本机 TCP 队列**：蓝牙保持常驻、断线自动重连，多次独立提交按顺序接在同一卷纸上连续出纸。
 - **自定义图像与图文混排**：本地 CoreText/CoreGraphics 渲染中文、图片、二维码和图形，Floyd–Steinberg 抖动后走 CPCL `EG` 位图打印。
 - **单页刻度一键校准 + 照片分析工具**：自动计算“打印头到撕纸口/蓝挡条”的精确距离，给出 `tear` 与 `tail_feed` 推荐参数。
+- **网友来信 API**：外部前端把信提交到本机 JSON API，按经典英文抬头信（发送人 / 右对齐接收人 / 正文）用**打印机原生点阵字体**排版后直接打印，自带校验、按 IP 与每日额度限流、离线排队与存档；用 `tailscale funnel` 即可对外。
 - **实测定制的走纸控制**：解决了原厂默认“停止位置”回退叠字、`FORM` 换页多走空白纸、`POSTFEED` 不生效、空白页走纸不准等真机问题。
 
 > 本仓库不隶属于汉印 / HPRT 官方。固件本身的指令行为基于实机验证和官方 CPCL 手册、SDK 逆向整理。
@@ -25,6 +26,7 @@ English summary: A macOS command-line driver and local streaming print server fo
 - [快速开始](#快速开始)
 - [命令参考](#命令参考)
 - [本机 TCP 与 JSON 协议](#本机-tcp-与-json-协议)
+- [网友来信 API](#网友来信-api)
 - [校准打印头到撕纸口的距离](#校准打印头到撕纸口的距离)
 - [原理与逆向笔记](#原理与逆向笔记)
 - [常见问题](#常见问题)
@@ -63,12 +65,15 @@ English summary: A macOS command-line driver and local streaming print server fo
 │   │   ├── Bitmap.swift          # 灰度渲染、Floyd–Steinberg 抖动、QR 码、图片绘制
 │   │   ├── CPCL.swift            # 纯函数 CPCL 指令构造（不依赖蓝牙，可单测）
 │   │   ├── BLEPrinter.swift      # CoreBluetooth 连接、自动重连、MTU 流控写入
-│   │   └── Server.swift          # 本机回环 TCP 流式服务 + 客户端（支持持久连接）
+│   │   ├── Server.swift          # 本机回环 TCP 流式服务 + 客户端（支持持久连接）
+│   │   ├── Letter.swift          # 来信模型、校验、原生字体经典英文抬头排版（版式元素表 → CPCL / 预览）
+│   │   └── LetterServer.swift    # 来信 JSON API：限流 / 每日额度 / 离线队列 / 存档
 │   └── hanyin/
 │       └── main.swift            # CLI 参数解析与子命令实现
-├── Tests/
-│   └── HanyinCoreTests/
-│       └── CPCLTests.swift       # 离线单元测试（不碰蓝牙、不走纸）
+└── Tests/
+    └── HanyinCoreTests/
+        ├── CPCLTests.swift       # 离线单元测试（不碰蓝牙、不走纸）
+        └── LetterTests.swift     # 来信排版 / 校验 / HTTP 解析 / 限流规则
 └── tools/
     └── calibrate_photo.py        # 校准尺照片分析脚本（纯标准库 + macOS sips）
 ```
@@ -202,6 +207,7 @@ print_log("来自 Python 的日志")
 | `./hanyin demo` | 直连打印内置图文混排测试标签 |
 | `./hanyin print` | 直连打印自定义 `--text` / `--image` / `--native` 任务 |
 | `./hanyin preview` | 仅本地渲染预览 PNG，不连接蓝牙 |
+| `./hanyin letter` | 网友来信 API：蓝牙打印服务 + `127.0.0.1:8080` JSON API。支持 `--api-port`、`--to`、`--max-chars`、`--rate`、`--daily`、`--daily-ip`、`--archive`、`--cors`、`--no-print`、`--postmark-region`、`--postmark-office`、`--no-postmark`（见[网友来信 API](#网友来信-api)） |
 
 通用选项：
 
@@ -250,6 +256,109 @@ print_log("来自 Python 的日志")
 文本任务（包括 JSON 里的 `text`、`image`）支持通用可选键 `"tail_feed": <整数>` 来覆盖这一次任务的 `tail_feed`。
 
 > 注意：`set_*` 只修改**当前进程内存中的默认值**。若希望服务重启后仍使用特定参数，请把参数写进启动命令，例如 `./hanyin serve --tail-feed 0 --tear-feed 94`。
+
+---
+
+## 网友来信 API
+
+一个“棉花糖”式的小服务：网友通过任意独立前端（或 curl）把信提交到本机 API，服务端按**经典英文抬头信**排版——左上角发送人、其下右侧对齐的接收人、再往下是正文与署名——文字全部使用**打印机原生点阵字体**（`COUNTRY CHINA` + GB18030 `TEXT`），右上角再盖一枚按中国邮政日戳国标版式渲染的**邮戳**（唯一的位图元素），然后直接送到热敏打印机，每封信结尾自动送到撕纸口，撕下来就能读。一封信约 10 KB 指令，BLE 写入 1–4 秒。
+
+前端完全独立（纯静态站即可，API 默认带 `Access-Control-Allow-Origin: *`），本仓库只负责**渲染、校验、限流和打印**。
+
+### 启动
+
+```bash
+# 正式：同时拉起蓝牙打印服务 + API（API 默认只绑 127.0.0.1:8080）
+./hanyin letter --to 你的名字          # 等价于 make letter --to 你的名字
+
+# 试运行：不连打印机、不打印（也无需蓝牙权限），只走校验 / 限流 / 存档，方便先接前端
+./hanyin letter --no-print --to 你的名字
+
+# 暴露到公网。Funnel 会把客户端 IP 放进 X-Forwarded-For，按 IP 限流依赖它
+tailscale funnel --bg 8080
+```
+
+启动后每封信同时存档为 `./letters/NNNN.json` 与 `NNNN.png`（已在 `.gitignore`），编号与“今日已寄数量”在重启后延续。打印机离线时提交的信进入内存邮筒，BLE 重连后按顺序补打。
+
+### 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/`、`/llms.txt` | **给 Agent 看的说明书**：自包含的 Markdown——这是什么、怎么寄、字段、限额、礼节，限额与默认值从运行配置实时生成。把这个链接发给任何 Agent，它读完就能寄信 |
+| `GET` | `/openapi.json` | OpenAPI 3 描述（servers 带公网地址） |
+| `POST` | `/api/letter` | 提交一封信。请求体 `{"from":"发送人","to":"接收人","body":"正文","postmark":{"region":"…","office":"…","serial":"…"}}`，除 `body` 外均可省略 |
+| `POST` | `/api/preview` | 用与打印**同一份版式元素表**（断行、坐标）模拟原生字体的 1-bit 预览 PNG；字形为近似，位置与断行与纸面一致。宽松模式：超长截断、空正文显示占位提示，适合前端边输入边预览 |
+| `GET` | `/api/status` | 打印机在线状态、今日已寄 / 排队数、默认收件人、邮戳默认值、各项限额、文档链接 |
+| `GET` | `/healthz` | 存活检查 |
+| `OPTIONS` | 任意路径 | CORS 预检（204） |
+
+`postmark` 对象可选：调用方（人或 Agent）可以指定邮戳里的文字——`region` 上环地名（≤ 6 字）、`office` 下环局所名（≤ 5 字，拉丁字母与数字同用压缩等线体）、`serial` 日戳序号（1–3 位字母数字）；省略的字段用 `--postmark-region` / `--postmark-office` 的默认值。服务端只做长度与字符校验，保证弧线不越过水平轴、渲染不出界。响应的 `letter.postmark` 回传实际使用的值。
+
+`POST /api/letter` 成功响应，任务进入串行打印队列后**立即返回**（写入结果见服务日志与 `/api/status`）：
+
+```json
+{"ok":true,"id":42,"state":"printing","queued":0,
+ "letter":{"from":"阿禾","to":"sky","body":"见字如面。","date":"2026-12-30T12:23:06Z"}}
+```
+
+- `200 state=printing`：打印机在线，正在打印；`202 state=queued`：打印机离线，已排队，上线后自动补打；`--no-print` 下为 `200 state=dry-run`。
+- `letter` 回传的是**服务端规范化之后**的内容（去掉 emoji / 控制字符、补默认发送人与接收人），前端用它再调 `/api/preview` 即可显示与纸面一致的“已寄出”效果。
+- 文档里的 Base URL 按请求头推导：经 Funnel 时取 `X-Forwarded-Host` / `X-Forwarded-Proto`（`*.ts.net` 一律按 https），本机直连就是 `http://127.0.0.1:8080`。
+
+错误码：`400` 字段不合法（`{"ok":false,"error":"信件内容不能为空"}`，文案可直接展示）；`429` 触发限流（附 `retry_after` 秒数）；`405` / `404`。
+
+### 校验与限额
+
+| 规则 | 默认 | 参数 |
+|---|---|---|
+| 发送人 / 接收人长度 | 最多 16 字；发送人为空 → `匿名网友`，接收人为空 → `--to` | — |
+| 正文长度 | 最多 500 字（约 23 行，≈14 cm 纸） | `--max-chars` |
+| 同一访客两封最小间隔 | 60 秒 | `--rate` |
+| 同一访客每天 | 3 封 | `--daily-ip` |
+| 全天总量 | 50 封 | `--daily` |
+| 全局最小间隔 | 3 秒 | — |
+
+“每天”按本机时区的自然日计算；同一访客同时命中多条规则时，优先提示与其自身相关的那条。访客 IP 取 `CF-Connecting-IP` → `X-Forwarded-For` 第一跳 → 连接对端地址，因此请保持默认的回环绑定、只经 Funnel 暴露，避免直连伪造 `X-Forwarded-For` 绕过按 IP 的限额。
+
+版式全部使用打印机原生字库（GB18030），因此彩色 emoji、GBK 以外的生僻字与符号（含 ZWJ 组合、肤色修饰、国旗）没有字形可用，会在校验时整段剔除；`①`、`♂` 这类 GBK 符号保留。预览与打印走同一套断行、坐标和剔除逻辑。
+
+```bash
+curl -s localhost:8080/api/status
+curl -s -X POST localhost:8080/api/letter -H 'Content-Type: application/json' \
+  -d '{"from":"阿禾","body":"见字如面。\n今天路过一家旧书店，想起你。"}'
+curl -s -X POST localhost:8080/api/preview -H 'Content-Type: application/json' \
+  -d '{"from":"阿禾","body":"预览"}' -o preview.png
+```
+
+### 排版（打印机原生字体）
+
+| 元素 | 原生字体 | 位置 |
+|---|---|---|
+| `No. NNNN` | font 7（ASCII 12×24） | 左上首行 |
+| 发送人 | font 4（CJK 32×32，放不下时用 font 7 折行） | 编号下方左对齐 |
+| 英文长日期 | font 7（ASCII 12×24） | 发送人下方 |
+| 邮戳 | 位图，见下节 | 右上角，Φ24 mm |
+| `致 接收人` | font 7（CJK 24×24 / ASCII 12×24） | 邮戳下方，右对齐 |
+| 正文 | font 7，行距 36 点，段距 / 空行 16 点 | 左边距 30 点 |
+| `—— 发送人` | font 7 | 正文后右对齐 |
+| 页脚「一封来自互联网的信」 | font 7 | 虚线下居中 |
+
+断行按实测字宽（CJK 24 / ASCII 12）计算，中文避头尾、英文按词换行、超长单词按字拆分（`CPCL.wrapNative`，与日志打印共用）。左右边距各 30 点；每封信结尾追加 `tear_feed` 点白行走纸到撕纸口，默认即可逐封撕下。版式是一张 `LetterLayout` 元素表，`Letter.printJob` 把它编成 `TEXT` / `LINE` 指令，`Letter.render` 用同一张表画出预览。
+
+### 邮戳
+
+按现行国标 **YZ/T 0184—2022《邮政日戳技术条件》** 的普通日戳版式渲染，Φ24 mm（标准 25 ± 1 mm）；环线、字号、字距和文字带半径不是照抄国标刀口，而是用 `tools/postmark_compare.py` 对 5 枚真实日戳（Wikimedia Commons，CC0/CC BY/CC BY-SA）逐像素对齐量出来的：
+
+| 戳面位置 | 内容 |
+|---|---|
+| 上环（弧排，长仿宋） | 地名 → 默认「中国邮政」，`--postmark-region`（最多 6 字） |
+| 中部（压缩粗等线数字） | `YYYY.MM.DD.HH`，取信件寄出时间（本机时区） |
+| 下环（弧排） | 局所名 → 默认「泰达MSD」（天津滨海泰达 MSD 那个所），`--postmark-office`（最多 5 字）；拉丁字母与数字同用压缩等线体 |
+| 紧随局所名 | 日戳序号「1」 |
+
+每个字沿圆弧单独旋转、字顶指向圆心或圆外，这是原生字体做不到的，所以邮戳是整封信唯一的位图（`EG` 局部贴图，约 9 KB）；中文用系统的华文仿宋纵向拉伸 1.33× 成长仿宋，数字用 DIN Condensed Bold 压缩成钢戳的窄等线（真实日戳的数字笔画约 1.75 点，低于热敏打印稳定输出的下限，压缩细体会按像素对齐随机断笔，因此数字略重于真戳），二值化阈值偏向出墨以保证中文细线连续。`--no-postmark` 不盖章。
+
+复测：`make && ./hanyin letter --no-print --api-port 18090 &`，`POST /api/preview` 后裁出 (352, 12) 起的 192×192，跑 `python3 tools/postmark_compare.py ours.png 参考图…`，输出指标表与 overlay / xor 图到 `build/postmark-compare/`。
 
 ---
 

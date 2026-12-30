@@ -18,6 +18,109 @@ public enum CPCL {
         continuous ? Data("PRINT\r\n".utf8) : Data("FORM\r\nPRINT\r\n".utf8)
     }
 
+    /// Resident bitmap fonts of HM-A300E (`COUNTRY CHINA` + GB18030): fixed per-glyph advances and cell
+    /// heights measured on hardware (SDK font table).
+    public struct NativeFont: Equatable {
+        public let id: Int
+        /// Advance of a double-byte (CJK / full-width) glyph.
+        public let cjk: Int
+        /// Advance of an ASCII glyph.
+        public let ascii: Int
+        /// Cell height.
+        public let height: Int
+
+        public init(id: Int, cjk: Int, ascii: Int, height: Int) {
+            self.id = id
+            self.cjk = cjk
+            self.ascii = ascii
+            self.height = height
+        }
+
+        /// `font 7`: CJK 24×24 / ASCII 12×24 — the default text font.
+        public static let regular = NativeFont(id: 7, cjk: 24, ascii: 12, height: 24)
+        /// `font 4`: CJK 32×32 / ASCII 16×32 — headings.
+        public static let large = NativeFont(id: 4, cjk: 32, ascii: 16, height: 32)
+        /// `font 3`: CJK 20×20 / ASCII 10×20 — small print.
+        public static let small = NativeFont(id: 3, cjk: 20, ascii: 10, height: 20)
+
+        /// Printed width of `s` in dots.
+        public func advance(_ s: String) -> Int {
+            s.unicodeScalars.reduce(0) { $0 + (String($1).gbkData().count > 1 ? cjk : ascii) }
+        }
+    }
+
+    /// Closing punctuation that must never start a line (CJK kinsoku + ASCII).
+    public static let noLineStart: Set<String> = Set("。，、；：？！）】》」』,.;:!?)]}%".map { String($0) })
+
+    /// Line breaking for a fixed-advance resident font: CJK glyphs break anywhere (closing punctuation
+    /// never starts a line), Latin words stay whole unless longer than `maxW`, a break replaces the space.
+    public static func wrapNative(_ text: String, font: NativeFont, maxW: Int) -> [String] {
+        var lines: [String] = []
+        for para in text.components(separatedBy: "\n") {
+            var cur = "", curW = 0
+            func flush() {
+                lines.append(cur.replacingOccurrences(of: " +$", with: "", options: .regularExpression))
+                cur = ""
+                curW = 0
+            }
+            // Tokens: one CJK glyph, one space, or a run of ASCII non-space characters (a word).
+            var tokens: [String] = []
+            var word = ""
+            for sc in para.unicodeScalars {
+                if sc == " " {
+                    if !word.isEmpty { tokens.append(word); word = "" }
+                    tokens.append(" ")
+                } else if sc.value < 0x80 {
+                    word.unicodeScalars.append(sc)
+                } else {
+                    if !word.isEmpty { tokens.append(word); word = "" }
+                    tokens.append(String(sc))
+                }
+            }
+            if !word.isEmpty { tokens.append(word) }
+
+            for t in tokens {
+                let w = font.advance(t)
+                if curW + w > maxW, !cur.isEmpty {
+                    if t == " " { flush(); continue }
+                    if let first = t.unicodeScalars.first, noLineStart.contains(String(first)) {
+                        cur += t
+                        flush()
+                        continue
+                    }
+                    flush()
+                }
+                if w > maxW {
+                    // A word longer than a whole line: fall back to glyph-level splitting.
+                    for sc in t.unicodeScalars {
+                        let a = font.advance(String(sc))
+                        if curW + a > maxW, !cur.isEmpty { flush() }
+                        cur.unicodeScalars.append(sc)
+                        curW += a
+                    }
+                    continue
+                }
+                cur += t
+                curW += w
+            }
+            if !cur.isEmpty || lines.isEmpty { flush() }
+        }
+        return lines
+    }
+
+    /// `TEXT <font> 0 <x> <y> <gbk>` command line.
+    public static func text(_ s: String, font: NativeFont, x: Int, y: Int) -> Data {
+        var out = Data("TEXT \(font.id) 0 \(x) \(y) ".utf8)
+        out.append(s.gbkData())
+        out.append(Data("\r\n".utf8))
+        return out
+    }
+
+    /// Horizontal `LINE` command of `width` dots.
+    public static func rule(x0: Int, x1: Int, y: Int, width: Int = 1) -> Data {
+        Data("LINE \(x0) \(y) \(x1) \(y) \(max(1, width))\r\n".utf8)
+    }
+
     /// Parse hex string into bytes (ignores whitespace).
     public static func dataFromHex(_ hex: String) -> Data {
         let clean = hex.filter { !$0.isWhitespace }
@@ -92,32 +195,7 @@ public enum CPCL {
         let rightSafetyDots = 24
         let maxW = max(120, width - xMargin - rightSafetyDots)
 
-        let tokens: [String] = full.unicodeScalars.map { String($0) }
-        func adv(_ s: String) -> Int { s.gbkData().count > 1 ? cjkAdv : ascAdv }
-
-        // Closing punctuation must never start a new line.
-        let noLineStart: Set<String> = Set("。，、；：？！）】》」』,.;:!?)]}%".map { String($0) })
-
-        var lines: [String] = []
-        var cur = ""
-        var curW = 0
-        for t in tokens {
-            if t == "\n" {
-                lines.append(cur); cur = ""; curW = 0; continue
-            }
-            let a = adv(t)
-            if curW + a > maxW && !cur.isEmpty {
-                if noLineStart.contains(t) {
-                    cur.append(t)
-                    lines.append(cur)
-                    cur = ""; curW = 0
-                    continue
-                }
-                lines.append(cur); cur = ""; curW = 0
-            }
-            cur.append(t); curW += a
-        }
-        if !cur.isEmpty || lines.isEmpty { lines.append(cur) }
+        let lines = wrapNative(full, font: NativeFont(id: font, cjk: cjkAdv, ascii: ascAdv, height: lineStep), maxW: maxW)
 
         let topPad = 12, bottomPad = 12
         var h = topPad + lines.count * lineStep + bottomPad + max(0, tailFeed)

@@ -7,7 +7,7 @@ export DEVELOPER_DIR := /Applications/Xcode.app/Contents/Developer
 endif
 endif
 
-.PHONY: all build release debug test clean install serve calibrate
+.PHONY: all build release debug test clean serve calibrate letter
 
 all: release
 
@@ -35,3 +35,7 @@ serve: release
 
 calibrate: release
 	./hanyin calibrate
+
+# Letter-box API (printer + JSON API on 127.0.0.1:8080); expose with `tailscale funnel --bg 8080`.
+letter: release
+	./hanyin letter

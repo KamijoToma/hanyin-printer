@@ -15,9 +15,11 @@ struct ParsedArgs {
     static let valueFlags: Set<String> = [
         "--name", "--width", "--port", "--tail-feed", "--tear-feed",
         "--text", "--image", "--copies", "--threshold", "--preview", "--font",
+        "--host", "--api-port", "--to", "--max-chars", "--rate", "--daily", "--daily-ip", "--archive", "--cors",
+        "--postmark-region", "--postmark-office",
     ]
     static let multiFlags: Set<String> = ["--native"]
-    static let boolFlags: Set<String> = ["--label-paper", "--preview-only", "--help", "-h", "--demo"]
+    static let boolFlags: Set<String> = ["--label-paper", "--preview-only", "--help", "-h", "--demo", "--no-print", "--no-postmark"]
 
     init(_ raw: [String]) {
         var i = 0
@@ -82,6 +84,20 @@ func printUsage() {
       ./hanyin calibrate
          打印 1..12 编号刻度并停在页尾；随后正对撕纸口拍照（不要撕纸），运行：
          python3 tools/calibrate_photo.py 照片.HEIC --tick-band X0 X1 --ks 1,2,...
+
+    6) 网友来信 API（经典英文抬头信排版；前端独立，默认只绑本机回环，用 tailscale funnel 暴露）
+      ./hanyin letter [--api-port 8080] [--to 你的名字] [--max-chars 500]
+                      [--rate 60] [--daily 50] [--daily-ip 3] [--archive letters] [--cors *] [--no-print]
+                      [--postmark-region 中国邮政] [--postmark-office 泰达MSD] [--no-postmark]
+         --api-port <端口>  API 监听端口 (默认 8080)；--host 默认 127.0.0.1
+         --to <名字>       接收人默认值 (默认 "你")
+         --rate <秒>       同一访客两封信的最小间隔 (默认 60)
+         --daily <封>      全天最多打印 (默认 50)；--daily-ip <封> 每人每天最多 (默认 3)
+         --no-print        试运行：不连打印机、不打印，只做校验/限流/存档 (无需蓝牙权限)
+         --postmark-region <地名>  邮戳上环地名 (默认 "中国邮政"，最多 6 字)
+         --postmark-office <局所>  邮戳下环局所名 (默认 "泰达MSD"，最多 5 字)；--no-postmark 不盖章
+         版式全部使用打印机原生点阵字体 (font 7/4/3，GB18030)；只有邮戳是位图
+         每封信结尾自动送纸 tear_feed 点，打完即可撕下。对外：tailscale funnel --bg 8080
 
     通用选项:
       --name <前缀>   蓝牙名称前缀 (默认自动匹配 HM-A300 / HPRT / A300E)
@@ -152,6 +168,42 @@ case "serve":
         continuous: continuous, tailFeedDots: tailFeed, tearFeedDots: tearFeed
     )
     server.run()
+
+case "letter":
+    var letterConfig = LetterServer.Config()
+    letterConfig.host = parsed.str("host") ?? letterConfig.host
+    letterConfig.port = UInt16(clamping: parsed.int("api-port", 8080))
+    letterConfig.defaultTo = parsed.str("to") ?? letterConfig.defaultTo
+    letterConfig.maxBodyChars = parsed.int("max-chars", letterConfig.maxBodyChars)
+    letterConfig.limits = RateLimiter.Limits(
+        perIPInterval: TimeInterval(parsed.int("rate", 60)),
+        globalInterval: letterConfig.limits.globalInterval,
+        dailyTotal: parsed.int("daily", letterConfig.limits.dailyTotal),
+        dailyPerIP: parsed.int("daily-ip", letterConfig.limits.dailyPerIP)
+    )
+    letterConfig.archiveDir = parsed.str("archive") ?? letterConfig.archiveDir
+    letterConfig.tearFeedDots = tearFeed
+    letterConfig.continuous = continuous
+    letterConfig.corsOrigin = parsed.str("cors") ?? letterConfig.corsOrigin
+    letterConfig.postmarkRegion = parsed.str("postmark-region") ?? letterConfig.postmarkRegion
+    if parsed.flag("--no-postmark") {
+        letterConfig.postmarkOffice = nil
+    } else if let office = parsed.str("postmark-office") {
+        letterConfig.postmarkOffice = office
+    }
+    if let office = letterConfig.postmarkOffice, office.count > Postmark.maxOfficeLength {
+        print("--postmark-office 最多 \(Postmark.maxOfficeLength) 个字，收到 \(office.count) 个")
+        exit(2)
+    }
+    if letterConfig.postmarkRegion.count > Postmark.maxRegionLength {
+        print("--postmark-region 最多 \(Postmark.maxRegionLength) 个字，收到 \(letterConfig.postmarkRegion.count) 个")
+        exit(2)
+    }
+    let printServer: PrintServer? = parsed.flag("--no-print") ? nil : PrintServer(
+        port: port, namePrefix: namePrefix, widthDots: widthDots,
+        continuous: continuous, tailFeedDots: tailFeed, tearFeedDots: tearFeed
+    )
+    LetterServer(printServer: printServer, config: letterConfig).run()
 
 case "send":
     let msg = cmdArgs.joined(separator: " ")

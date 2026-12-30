@@ -59,7 +59,8 @@ public struct MonoBitmap {
         return m
     }
 
-    public func savePNG(path: String) {
+    /// Encoded PNG bytes of this bitmap.
+    public func pngData() -> Data? {
         let cs = CGColorSpaceCreateDeviceGray()
         var copy = gray
         guard let ctx = CGContext(
@@ -67,11 +68,34 @@ public struct MonoBitmap {
             bitsPerComponent: 8, bytesPerRow: width, space: cs,
             bitmapInfo: CGImageAlphaInfo.none.rawValue
         ), let img = ctx.makeImage(),
-           let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, "public.png" as CFString, 1, nil) else {
-            return
+              let out = CFDataCreateMutable(kCFAllocatorDefault, 0),
+              let dest = CGImageDestinationCreateWithData(out, "public.png" as CFString, 1, nil) else {
+            return nil
         }
         CGImageDestinationAddImage(dest, img, nil)
-        CGImageDestinationFinalize(dest)
+        return CGImageDestinationFinalize(dest) ? out as Data : nil
+    }
+
+    public func savePNG(path: String) {
+        guard let data = pngData() else { return }
+        try? data.write(to: URL(fileURLWithPath: path))
+    }
+
+    /// Bounding box (in dot coordinates) of pixels darker than `maxGray` within `rows` (default: all);
+    /// `nil` when nothing is inked.
+    public func inkBounds(maxGray: UInt8 = 128, rows: Range<Int>? = nil) -> (minX: Int, maxX: Int, minY: Int, maxY: Int)? {
+        let rows = rows ?? 0..<height
+        var minX = width, maxX = -1, minY = height, maxY = -1
+        for y in rows {
+            let row = y * width
+            for x in 0..<width where gray[row + x] < maxGray {
+                if x < minX { minX = x }
+                if x > maxX { maxX = x }
+                if y < minY { minY = y }
+                maxY = y
+            }
+        }
+        return maxX < 0 ? nil : (minX, maxX, minY, maxY)
     }
 }
 
@@ -96,19 +120,47 @@ func withGrayCanvas(width w: Int, height h: Int, _ draw: (CGContext) -> Void) ->
     return bmp
 }
 
-func drawText(_ text: String, in ctx: CGContext, x: CGFloat, yBaselineFromTop: CGFloat, size: CGFloat, bold: Bool = false) {
-    let font = CTFontCreateWithName((bold ? "PingFangSC-Semibold" : "PingFangSC-Regular") as CFString, size, nil)
-    let attrs: [NSAttributedString.Key: Any] = [
+func ctFont(_ name: String, _ size: CGFloat) -> CTFont {
+    CTFontCreateWithName(name as CFString, size, nil)
+}
+
+func attributedLine(_ text: String, font: CTFont) -> NSAttributedString {
+    NSAttributedString(string: text, attributes: [
         kCTFontAttributeName as NSAttributedString.Key: font,
         kCTForegroundColorAttributeName as NSAttributedString.Key: CGColor(gray: 0, alpha: 1),
-    ]
-    let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attrs))
+    ])
+}
+
+/// Simulates a resident bitmap font for previews: every glyph is drawn inside its fixed cell
+/// (`font.cjk` / `font.ascii` wide, `font.height` tall) so the preview shares the print layout.
+/// CJK uses PingFang, ASCII uses a monospace face that fits the half-width cell.
+func drawNativeText(_ text: String, font: CPCL.NativeFont, x: CGFloat, y: CGFloat, in ctx: CGContext) {
+    var cellX = x
+    for sc in text.unicodeScalars {
+        let doubleByte = String(sc).gbkData().count > 1
+        let cellW = CGFloat(doubleByte ? font.cjk : font.ascii)
+        if sc != " " {
+            let size = CGFloat(font.height) * (doubleByte ? 0.92 : 0.75)
+            let face = doubleByte ? "PingFangSC-Regular" : "Menlo"
+            drawLine(String(sc), font: ctFont(face, size), in: ctx, x: cellX, baseline: y + (CGFloat(font.height) + 0.72 * size) / 2)
+        }
+        cellX += cellW
+    }
+}
+
+/// Draw one line with its baseline `baseline` dots below the top edge of the (top-down) canvas.
+func drawLine(_ text: String, font: CTFont, in ctx: CGContext, x: CGFloat, baseline: CGFloat) {
+    let line = CTLineCreateWithAttributedString(attributedLine(text, font: font))
     ctx.saveGState()
-    ctx.translateBy(x: x, y: yBaselineFromTop)
+    ctx.translateBy(x: x, y: baseline)
     ctx.scaleBy(x: 1, y: -1)
     ctx.textPosition = .zero
     CTLineDraw(line, ctx)
     ctx.restoreGState()
+}
+
+func drawText(_ text: String, in ctx: CGContext, x: CGFloat, yBaselineFromTop: CGFloat, size: CGFloat, bold: Bool = false) {
+    drawLine(text, font: ctFont(bold ? "PingFangSC-Semibold" : "PingFangSC-Regular", size), in: ctx, x: x, baseline: yBaselineFromTop)
 }
 
 func measureText(_ text: String, size: CGFloat, bold: Bool = false) -> CGFloat {

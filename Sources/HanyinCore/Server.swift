@@ -27,7 +27,8 @@ public final class PrintServer {
         self.tearFeedDots = tearFeedDots
     }
 
-    public func run() -> Never {
+    /// Starts the BLE connection, the loopback TCP listener and the exit signal handlers; returns immediately.
+    public func start() {
         jobQueue.async { _ = self.printer.connectAndWait(timeout: 30) }
         let params = NWParameters.tcp
         // Bind loopback only: never expose an unauthenticated raw-print port to the LAN.
@@ -42,23 +43,16 @@ public final class PrintServer {
             exit(1)
         }
 
-        let cleanup: () -> Void = { [weak self] in
-            self?.printer.disconnect()
-            exit(0)
-        }
-        signal(SIGINT, SIG_IGN)
-        signal(SIGTERM, SIG_IGN)
-        let sigInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-        sigInt.setEventHandler(handler: cleanup)
-        sigInt.resume()
-        let sigTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        sigTerm.setEventHandler(handler: cleanup)
-        sigTerm.resume()
-
+        installExitHandlers { [weak self] in self?.printer.disconnect() }
         listener?.newConnectionHandler = { [weak self] conn in self?.handleConnection(conn) }
         listener?.start(queue: DispatchQueue(label: "com.hanyin.printer.net"))
         print("[服务] 流式打印服务已启动: tcp://127.0.0.1:\(port) (仅本机回环, 连续纸模式=\(continuous), tail_feed=\(tailFeedDots), tear_feed=\(tearFeedDots))")
         fflush(stdout)
+    }
+
+    /// `start()` followed by the blocking main run loop.
+    public func run() -> Never {
+        start()
         dispatchMain()
     }
 
@@ -175,17 +169,50 @@ public final class PrintServer {
                 reply("ERR unsupported request")
                 return
             }
-            let t0 = Date()
-            let ok = self.printer.write(data, withResponse: true)
-            let dt = Date().timeIntervalSince(t0)
-            if ok {
-                print("[打印] \(desc) -> \(data.count)B, \(String(format: "%.2f", dt))s")
-                fflush(stdout)
-                reply("OK \(desc)")
-            } else {
-                reply("ERR write failed")
-            }
+            self.send(data, desc: desc, reply: reply)
         }
+    }
+
+    /// Queues one already-rendered CPCL job (in-process callers such as the letter site).
+    public func processJob(_ data: Data, desc: String, reply: @escaping (String) -> Void) {
+        jobQueue.async { self.send(data, desc: desc, reply: reply) }
+    }
+
+    /// Writes one job to the printer through the serial queue. Reply is `OK …` / `ERR …`.
+    private func send(_ data: Data, desc: String, reply: @escaping (String) -> Void) {
+        guard printer.connected else {
+            reply("ERR printer not connected")
+            return
+        }
+        let t0 = Date()
+        let ok = printer.write(data, withResponse: true)
+        let dt = Date().timeIntervalSince(t0)
+        if ok {
+            print("[打印] \(desc) -> \(data.count)B, \(String(format: "%.2f", dt))s")
+            fflush(stdout)
+            reply("OK \(desc)")
+        } else {
+            reply("ERR write failed")
+        }
+    }
+}
+
+/// Keeps the exit signal sources alive: a resumed dispatch source that loses its last reference is
+/// cancelled, and with SIG_IGN already set the process would become unkillable by SIGINT/SIGTERM.
+private var exitSources: [DispatchSourceSignal] = []
+
+/// SIGINT / SIGTERM run `cleanup` once, then exit cleanly.
+public func installExitHandlers(_ cleanup: @escaping () -> Void) {
+    signal(SIGINT, SIG_IGN)
+    signal(SIGTERM, SIG_IGN)
+    exitSources = [SIGINT, SIGTERM].map { s in
+        let src = DispatchSource.makeSignalSource(signal: s, queue: .main)
+        src.setEventHandler {
+            cleanup()
+            exit(0)
+        }
+        src.resume()
+        return src
     }
 }
 

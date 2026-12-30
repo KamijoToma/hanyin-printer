@@ -20,3 +20,9 @@ __pycache__/
 /preview*.png
 /calib*.png
 *.tmp
+
+# Archived letters written by `./hanyin letter` (private, machine-generated)
+/letters/
+
+# Outputs of tools/postmark_compare.py (overlay / xor images, metrics)
+/build/
